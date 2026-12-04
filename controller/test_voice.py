@@ -119,6 +119,12 @@ class CrossCoupleDuringPttTest(unittest.TestCase):
         target, _ = self.client.mumble.sound_output.sent[0]
         self.assertEqual(target, self.client._xc_targets[11])
 
+    def test_plc_audio_is_local_only(self):
+        chunk = self.chunk()
+        chunk.concealed = True
+        self.client._forward_cross_couple(118000, chunk)
+        self.assertEqual(self.client.mumble.sound_output.sent, [])
+
     def test_does_not_forward_while_transmitting(self):
         self.client.transmitting = True
         self.client._forward_cross_couple(118000, self.chunk())
@@ -162,6 +168,44 @@ class CrossCoupleDuringPttTest(unittest.TestCase):
         self.assertTrue(targets, "应当发出了一些音频")
         self.assertTrue(targets <= allowed,
                         f"出现了意料之外的 target: {targets - allowed}")
+
+
+class ReceiveBufferIntegrationTest(unittest.TestCase):
+    def test_buffer_is_enabled_before_start(self):
+        client = VoiceClient('host', '1000', 'pw')
+        mumble = mock.Mock()
+
+        def check_start():
+            mumble.set_receive_buffer.assert_called_once_with(True)
+            raise RuntimeError('stop before opening network')
+
+        mumble.start.side_effect = check_start
+        with mock.patch.object(voice, 'bounded_mumble', return_value=mock.Mock(return_value=mumble)), \
+                mock.patch.object(voice.pyaudio, 'PyAudio'), \
+                mock.patch.object(client, '_find_best_sample_rate', return_value=48000), \
+                mock.patch.object(client, '_abort_connect'):
+            self.assertFalse(client.connect())
+        mumble.start.assert_called_once()
+
+    def test_concealed_audio_reaches_playback_but_not_cross_couple(self):
+        client = make_client()
+
+        class Users(dict):
+            myself = {'name': '1000', 'channel_id': 7}
+
+        client.mumble.users = Users()
+        client.mumble.channels = {7: {'name': 'FREQ_118000'}}
+        client._channel_to_khz = {7: 118000}
+        client._channel_ids = {118000: 7}
+        client._xc_channels = [7, 8]
+        client._program_cross_couple_targets()
+        pcm = b'\x10\x00' * 480
+        client._on_sound({'name': '1001', 'session': 1, 'channel_id': 7},
+                         types.SimpleNamespace(pcm=pcm, concealed=True))
+        self.assertIn((118000, 1), client._rx_mix_frames)
+        data, _ = client._playback_callback(None, 480, {}, 0)
+        self.assertEqual(data, pcm)
+        self.assertEqual(client.mumble.sound_output.sent, [])
 
 
 class RangeAudioTest(unittest.TestCase):

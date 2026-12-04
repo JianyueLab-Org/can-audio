@@ -512,6 +512,11 @@ class VoiceClient:
             self.mumble.on_reconnect = self._on_reconnect_attempt
             self.mumble.ip_family = self.ip_family
             self.mumble.set_receive_sound(True)
+            receive_buffer = getattr(self.mumble, 'set_receive_buffer', None)
+            if receive_buffer is not None:
+                receive_buffer(True)
+            else:
+                log.warning('receive buffering unavailable; upgrade pymumble-udp')
             self.mumble.callbacks.set_callback(PYMUMBLE_CLBK_CONNECTED, self._on_connected)
             # 被踢和普通掉线要分开，否则谁也说不清该不该连回去 —— 见
             # _on_user_removed。DISCONNECTED 不带理由，只听它的话两者一模一样。
@@ -1552,6 +1557,8 @@ class VoiceClient:
 
     def _forward_cross_couple(self, khz, soundchunk):
         """交叉耦合：在一个 XC 频率上收到的话音，转发到其它 XC 频率。"""
+        if getattr(soundchunk, 'concealed', False) is True:
+            return
         # 管制员正在讲话时不转发：一条连接只有一个发送队列，两股音频挤进去
         # 只会互相打断，而且此刻管制员的话音才是要紧的
         if self.transmitting:
