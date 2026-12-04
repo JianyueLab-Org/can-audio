@@ -1,5 +1,5 @@
 # 处理mumble的登录逻辑
-# https://ceruleanavi.net/api/v1/public/auth
+# https://api.ceruleanavi.net/api/v1/public/auth
 # json:{ "cid":"1000", "password": "1234"}
 # 正确返回200，错误返回400
 #

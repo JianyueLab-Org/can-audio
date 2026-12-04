@@ -85,6 +85,36 @@ C# 把 `gain_db` 按设备名和降噪状态存下来，之后在 `audio` 命令
 
 ## 开发与测试
 
+### 接收缓冲与丢包隐藏
+
+新版 `pymumble-udp` 提供可选的 `set_receive_buffer(True)`，引擎在连接前自动启用。
+每位说话人的 Opus 编码包按 10 ms 序号重排，在播放期限到达后才解码；短时缺包使用
+同一个 Opus 解码器的 PLC 合成音频，而不是直接补静音。首尾使用短淡入淡出。
+现有声卡回调继续只消费就绪的 PCM，不做网络等待或 Opus 解码。
+
+这是 Python 实现的有界缓冲，不是 Speex jitter buffer 的移植，也没有启用 Opus FEC。
+每轮发话默认增加约 40 ms 缓冲，根据已观察到的到包间隔波动，在下一轮发话时调整，
+最高 100 ms；句中不变速、不动态拉长播放时间。持续缺包最多合成 80 ms，随后淡出停止。
+迟到包和重复包丢弃，停话标记终止补偿；断线重连随 Mumble 用户表重建缓冲。
+PLC 合成音只用于本地播放，不参与交叉耦合。范围通话过滤与 ATIS 禁止交叉耦合的规则不变。
+
+旧版依赖没有该接口时，仍可连接，但会记录 `receive buffering unavailable` 警告，
+继续使用原来的立即解码方式。发布时需要先提交 `pymumble_udp`，再更新根目录依赖文件中的提交哈希。
+无需新增 DLL，也没有更改 C# JSON Lines 协议。
+
+测试工作区内尚未发布的依赖时，在仓库根目录设置：
+
+```powershell
+$env:PYTHONPATH = "$PWD\pymumble_udp"
+.\.venv\Scripts\python.exe -m unittest pymumble_py3.test_soundqueue -v
+.\.venv\Scripts\python.exe -m unittest discover -s controller -v
+```
+
+这些测试覆盖真实 Opus PLC、乱序、迟到、重复、可变包长、连续缺包上限、停话、多人隔离和
+交叉耦合隔离，但不代表真实声卡及弱网环境下的听感验证。对于长时间网络中断，PLC 无法恢复语音内容。
+
+### 环境与打包
+
 Python 3.12 x64（3.11 也能跑测试）：
 
 ```powershell
