@@ -49,7 +49,7 @@ interactive GUI in this repository any more.
 The image detects the ini and Ice slice paths. Build and startup require installed Murmur >= 1.5.735. The base image tag is pinned. The ATIS bot fleet is copied in; its dependencies (`pymumble`, `numpy`, `edge-tts`, `tabulate`, `ffmpeg`, `libopus0`) are installed only with `--build-arg WITH_ATIS=1`.
 Image construction makes the distro's blank `database=` explicit as `/var/lib/mumble-server/mumble-server.sqlite` and preserves nonempty operator paths. Bare-host startup requires an explicit database path.
 
-Build the Windows engine (from the component directory):
+Build the Windows engine (from the repository root):
 
 ```powershell
 pyinstaller --onefile --name can-voice controller\bridge.py
