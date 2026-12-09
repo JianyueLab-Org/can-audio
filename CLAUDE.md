@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A Mumble-based voice radio system for the Can online flight-sim network: pilots' sim COM1 frequency drives which Mumble channel they sit in, controllers run a stack of frequencies they monitor and transmit on, and server-side ATIS bots broadcast synthesized speech onto their own frequencies. Code comments and all user-facing UI strings are Chinese — keep new strings Chinese to match. **Log messages and logger names are the exception: those are English** (see the Logging section).
 
-There is no dependency manifest, test suite, or build script in the repo. Everything is run directly with `python` or packaged with PyInstaller.
+Dependencies are pinned in `requirements-voice.txt` (engine and ATIS worker) and `requirements-build.txt` (packaging). Every component has `unittest` tests next to it, and `native/rnnoise/build.ps1` builds the denoiser. The Python parts run directly with `python`; only the engine is packaged, with PyInstaller.
 
 ## Components
 
@@ -16,7 +16,7 @@ There is no dependency manifest, test suite, or build script in the repo. Everyt
 | `atis-worker/` | `can_mumble_worker.py` | **ATIS voice sender** for the C# desktop ATIS client ([can-atis](https://github.com/JianyueLab-Org/can-atis)): reads one broadcast as 48 kHz mono s16le PCM on stdin, joins `FREQ_xxxxxx`, loops it, reports connection state as JSON lines on stdout — protocol in `atis-worker/README.md` |
 | `server/` | `login.py`, `ATIS/mumble.py` | Runs on the Mumble/Murmur host: Ice authenticator + server-side ATIS bot fleet |
 
-**This repository (`main`; the old `new-client-sys` branch was merged into it) only holds the Python voice parts shared with the C# clients, plus the server.** The Python controller GUI (`gui.py`, settings, PTT via pynput/pygame, the radio stack model, i18n UI strings), the desktop ATIS client (`atis/`), the `xpc/` / `msfs/` pilot clients and the GitHub workflows have all been removed. UI, settings, PTT input and the radio-stack rules (RX/TX/XC coupling, the on-duty transmit gate, primary-frequency choice) now live in C#; the engine receives a finished `sync` plan (`controller/syncplan.py`) and just carries it out. Sections below that mention `gui.py`, `ptt.py`, `radiostack.py`, `atis/`, `xpc/` or `msfs/` describe removed code — treat them as history and design rationale, not as files to edit. The voice-engine behaviour they describe (`voice.py`, `mumblecompat.py`, reconnect limits, kick handling, channel resolution) still applies.
+**This repository (`main`; the old `new-client-sys` branch was merged into it) only holds the Python voice parts shared with the C# clients, plus the server.** The Python controller GUI (`gui.py`, settings, PTT via pynput/pygame, the radio stack model, i18n UI strings), the desktop ATIS client (`atis/`) and the `xpc/` / `msfs/` pilot clients have all been removed. One build workflow remains (`server-image.yml`, below) — the per-client packaging workflows are gone; the other workflow is `ai-code-review.yml`. UI, settings, PTT input and the radio-stack rules (RX/TX/XC coupling, the on-duty transmit gate, primary-frequency choice) now live in C#; the engine receives a finished `sync` plan (`controller/syncplan.py`) and just carries it out. Sections below that mention `gui.py`, `ptt.py`, `radiostack.py`, `atis/`, `xpc/` or `msfs/` describe removed code — treat them as history and design rationale, not as files to edit. The voice-engine behaviour they describe (`voice.py`, `mumblecompat.py`, reconnect limits, kick handling, channel resolution) still applies.
 
 `mumblecompat.py` exists in `controller/`, `atis-worker/` and `server/ATIS/` and must stay byte-identical (`server/ATIS/test_mumble.py` checks). Changing a command or event in `controller/bridge.py` is a protocol change: update `controller/README.md` and the C# side (`Services/VoiceBridge.cs`, `ViewModels/MainWindowViewModel.Backend.cs`) together. Likewise, changing `atis-worker/`'s arguments, stdin format or stdout states means updating `atis-worker/README.md` and can-atis's `Voice/Network/VoiceServerConnection.cs` together.
 
@@ -25,14 +25,15 @@ There is no dependency manifest, test suite, or build script in the repo. Everyt
 Run each app **from inside its own directory** — icon paths (`.\favicon.ico`) and config files are resolved relative to the CWD:
 
 ```powershell
-cd controller;    python gui.py     # ATC client
-cd atis;          python gui.py     # ATIS client
-cd xpc;           python gui.py     # XPC for CAN — X-Plane pilot client (voice + FSD)
-cd msfs;          python gui.py     # MSFS for CAN — same, for Microsoft Flight Simulator
+cd controller;    python bridge.py  # headless engine — spawned by the C# client, not run by hand
+cd atis-worker;   python can_mumble_worker.py   # spawned by can-atis, stdin is the PCM broadcast
 cd server\ATIS;   python mumble.py  # server-side ATIS manager (needs ffmpeg on PATH)
 python server\login.py              # Murmur Ice authenticator (run on the Mumble host)
 cd server; ./start.sh               # both of the above two, supervised (see below)
 ```
+
+Both client-side entry points speak JSON Lines with their C# parent over stdin/stdout; there is no
+interactive GUI in this repository any more.
 
 **The server ships as a container**: the root `Dockerfile` builds mumble-server plus `login.py`, and `server/start.sh` is its entrypoint (also the documented way to run it on a bare host — `--login` starts only the authenticator). Four things it does that the obvious Dockerfile does not, each of which produced a real failure mode:
 
@@ -48,13 +49,14 @@ cd server; ./start.sh               # both of the above two, supervised (see bel
 The image detects the ini and Ice slice paths. Build and startup require installed Murmur >= 1.5.735. The base image tag is pinned. The ATIS bot fleet is copied in; its dependencies (`pymumble`, `numpy`, `edge-tts`, `tabulate`, `ffmpeg`, `libopus0`) are installed only with `--build-arg WITH_ATIS=1`.
 Image construction makes the distro's blank `database=` explicit as `/var/lib/mumble-server/mumble-server.sqlite` and preserves nonempty operator paths. Bare-host startup requires an explicit database path.
 
-Build a Windows bundle (from the component directory):
+Build the Windows engine (from the repository root):
 
 ```powershell
-pyinstaller gui.spec
+pyinstaller --onefile --name can-voice controller\bridge.py
 ```
 
-**Run the one in `dist/`, never the one in `build/`.** PyInstaller leaves an identically-named exe in its work directory (`build/gui/`, named after the spec file), but that one is only the bootloader plus the archive — `python312.dll`, `opus.dll` and the Qt libraries all live in `dist/<name>/_internal/`. Launching the `build/` copy fails with *"Failed to load Python DLL … LoadLibrary: The specified module could not be found"*, which reads like a broken build but is just the wrong exe. The shippable output is `dist/audio-for-can/`, `dist/atis-for-can/` and `dist/xpc-for-can/`.
+The artifact is a single `can-voice.exe`; the C# clients ship it inside their own bundles. There is
+no `.spec` file in the repo and no Qt/Python runtime payload to keep alongside the exe.
 
 Tests — every component except `server/login.py` has some; each runs from its own directory and needs no server, no audio device and no network:
 
