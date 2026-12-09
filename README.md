@@ -8,8 +8,8 @@ COM1 频率决定他坐在哪个 Mumble 频道，管制员用一个电台栈同�
 通播客户端在 [can-atis](https://github.com/JianyueLab-Org/can-atis)；给 AI 助手看的工程约定在
 [`CLAUDE.md`](CLAUDE.md)。这份 README 是给要维护语音引擎、部署服务端的人看的。
 
-网络的另外两块在隔壁仓库：**can-fsd**（Go 写的 FSD 服务端 + 数据源）和
-**can-web**（网站、账号、雷达）。这个仓库只做语音，不参与飞行数据。
+网络的另外几块在隔壁仓库：**can-api**（账号与会话）、**can-fsd**（Go 写的 FSD 服务端
++ 数据源）、**can-web**（主站）和 **can-radar**（雷达）。这个仓库只做语音，不参与飞行数据。
 
 ---
 
@@ -217,7 +217,7 @@ docker compose --profile atis up -d --build
 ```
 
 `.env` 里要有 `ATIS_PASSWORD`。注意 `login.py` 里的保留账号旁路已经去掉了，
-那个 cid（默认 900）得在 can-web 那边真实存在。
+那个 cid（默认 900）得是 can-api 里真实的会员账号（rating ≥ 1）。
 
 `login.py` 是 Ice 认证器，会员凭据交给 `/api/v1/public/auth` 校验。
 认证器缺席时，强制外部认证的 Murmur 拒绝新准入。Ice 绑定要用主机安装版本生成
