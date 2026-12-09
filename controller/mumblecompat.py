@@ -79,7 +79,7 @@ PINNED_HOST = "audio.ceruleanavi.net"
 # 是：先发一版**同时收下新旧两个**指纹，等大家都更新了再把旧的删掉。急救口子
 # 是下面那个环境变量。
 PINNED_FINGERPRINTS = (
-    "b7b66eeb91d4a1044039263d1a1e10e179cd09abc1664e754c5a3f11c5bb331a",
+    "f2596f83ff3c187300ca63c068ae99186998dd7923013f02bad1616c92ca6ef7",
 )
 
 # 急救/自建用：逗号或空格分隔，允许带冒号，大小写随意。设了就完全取代上面那
