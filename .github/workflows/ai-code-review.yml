@@ -13,6 +13,6 @@ permissions:
 
 jobs:
   review:
-    uses: JianyueLab-Org/actions/.github/workflows/ai-code-review.yml@v27.1.0
+    uses: JianyueLab-Org/actions/.github/workflows/ai-code-review.yml@f88d7b04291aa9076f26949fa35bb04a6baa9cc1
     # Same org as the reusable workflow: AI_API_KEY and AI_BASE_URL are inherited.
     secrets: inherit
