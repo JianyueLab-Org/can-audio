@@ -117,10 +117,16 @@ RUN set -eu; \
 # 先把所有 ice= 行删干净（重复的 key QSettings 取最后一个），再插到第 1 行，
 # 那里一定在任何节之前。
 # 发行版的空 database= 显式使用数据目录；保留已配置的非空路径。
+#
+# **autobanAttempts=0：关掉 Murmur 按 IP 的自动封禁。** 默认 120 秒内同一 IP
+# 连 10 次就封 IP 300 秒，1.5 起连成功的登录也算（autobanSuccessfulConnections
+# 默认 true）。用户经中转服务器进来时共用中转的 IP，人一多或者服务端重启后
+# 大家一起重连，中转就被整个封掉，上面所有人一起掉线。限流按账号做：认证走
+# login.py → can-api，失败按 CAN ID 限流；要封人就封账号，不封 IP。
 RUN set -eu; \
     . /etc/can/paths.env; \
-    sed -i '/^#\?ice=/d; /^#\?logfile=/d; s|^database=[[:space:]]*$|database=/var/lib/mumble-server/mumble-server.sqlite|' "$MUMBLE_INI"; \
-    awk 'BEGIN { print "ice=\"tcp -h 127.0.0.1 -p 6502\""; print "logfile=" } { print }' \
+    sed -i '/^#\?ice=/d; /^#\?logfile=/d; /^[;#]\?[[:space:]]*autobanAttempts[[:space:]]*=/d; s|^database=[[:space:]]*$|database=/var/lib/mumble-server/mumble-server.sqlite|' "$MUMBLE_INI"; \
+    awk 'BEGIN { print "ice=\"tcp -h 127.0.0.1 -p 6502\""; print "logfile="; print "autobanAttempts=0" } { print }' \
         "$MUMBLE_INI" > "$MUMBLE_INI.new"; \
     cat "$MUMBLE_INI.new" > "$MUMBLE_INI"; \
     rm -f "$MUMBLE_INI.new"; \
