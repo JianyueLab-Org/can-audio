@@ -101,6 +101,15 @@ TEXT = {
     "denied.other":                {"zh": "服务器拒绝了操作: {kind}",
                                     "en": "The server refused the action: {kind}"},
     "denied.with_note":            {"zh": "{reason}（{note}）", "en": "{reason} ({note})"},
+
+    # ---------- 内话（landline.py / voice.py 的 line 命令）----------
+    # 命令出错时回给 C# 的 error 文字
+    "line.not_connected":   {"zh": "语音未连接，不能使用内话", "en": "Voice is not connected; the intercom is unavailable"},
+    "line.duplicate_id":    {"zh": "内话线路编号重复", "en": "Duplicate intercom line id"},
+    "line.unknown_op":      {"zh": "未知的内话操作: {op}", "en": "Unknown intercom operation: {op}"},
+    "line.bad_id":          {"zh": "内话线路编号无效", "en": "Invalid intercom line id"},
+    "line.bad_kind":        {"zh": "未知的内话类型: {kind}", "en": "Unknown intercom line type: {kind}"},
+    "line.bad_callsign":    {"zh": "呼号无效", "en": "Invalid callsign"},
 }
 
 _current = DEFAULT

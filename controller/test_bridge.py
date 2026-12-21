@@ -45,6 +45,25 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('error', replies[2])
         self.assertIsNone(replies[3]['result'])
 
+    def test_intercom_and_line_ptt_without_a_session(self):
+        """没连语音时：line 命令回错误（C# 据此提示），ptt 带 target 照常回 null。"""
+        process = subprocess.Popen([sys.executable, '-u', str(Path(__file__).with_name('bridge.py'))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8')
+        commands = '\n'.join(json.dumps(item) for item in [
+            {'id': 1, 'command': 'line', 'data': {'op': 'call', 'id': 'L1', 'cid': '1002', 'kind': 'cold'}},
+            {'id': 2, 'command': 'ptt', 'data': {'active': True, 'target': 'line'}},
+            {'id': 3, 'command': 'ptt', 'data': {'active': False, 'target': 'line'}},
+            {'id': 4, 'command': 'quit'},
+        ]) + '\n'
+        output, error = process.communicate(commands, timeout=20)
+        self.assertEqual(process.returncode, 0, error)
+        replies = {msg['id']: msg for line in output.splitlines()
+                   if 'id' in (msg := json.loads(line))}
+        self.assertIn('error', replies[1])
+        self.assertIsNone(replies[2]['result'])
+        self.assertIsNone(replies[3]['result'])
+
     def test_sync_plan_is_what_csharp_sends(self):
         from syncplan import SyncPlan
         plan = SyncPlan.from_dict({'rx': [118000, 121700], 'tx': [118000], 'xc': [],
