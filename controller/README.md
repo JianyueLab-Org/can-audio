@@ -1,6 +1,8 @@
 # Python 语音引擎
 
-C# 客户端（[can-audio-client](https://github.com/JianyueLab-Org/can-audio-client) 仓库的 `ui/src/ControllerClient`）负责界面、设置、PTT 输入（键盘 / 鼠标侧键 / 摇杆）、席位数据和电台栈规则；
+C# 客户端负责界面、设置、PTT 输入（键盘 / 鼠标侧键 / 摇杆）、席位数据和电台栈规则。现在有两个 C# 客户端用同一个引擎：
+[can-audio-client](https://github.com/JianyueLab-Org/can-audio-client)（`ui/src/ControllerClient`，独立的管制语音客户端）和
+[can-controller-client](https://github.com/JianyueLab-Org/can-controller-client)（雷达管制客户端，`src/RadarClient/Voice`，打包时放在程序目录的 `Voice/` 下）；
 本目录只负责**语音**：Mumble 连接、音频设备、收发、混音、降噪、麦克风增益。两边通过标准输入输出上的 JSON Lines 通信，
 入口是 `bridge.py`（发行时用 PyInstaller 打成 `can-voice.exe`，放在 C# 发行包的 `controller/` 下）。
 
@@ -16,8 +18,9 @@ C# 客户端（[can-audio-client](https://github.com/JianyueLab-Org/can-audio-cl
 | `connectionstatus.py` | 每秒上报的连接快照（传输方式、Ping RTT） |
 | `rxmix.py` / `denoise.py` / `micgain.py` | 多路接收混音、RNNoise 降噪、增益与限幅 |
 | `calibration.py` | 麦克风音量自动校准（静音 1 秒测底噪 + 朗读 8 秒） |
+| `landline.py` | 内话（地对地电话）：信令格式和线路表，见下文“内话” |
 | `mumblecompat.py` | pymumble 兼容补丁（TLS、证书钉扎、发送重试） |
-| `i18n.py` | `voice.*` / `reject.*` / `denied.*` 状态文字（中 / 英） |
+| `i18n.py` | `voice.*` / `reject.*` / `denied.*` / `line.*` 状态和错误文字（中 / 英） |
 
 ## 协议
 
@@ -32,12 +35,13 @@ C# 对每条命令等 90 秒。
 | --- | --- | --- | --- |
 | `devices` | 无 | `[{"index", "name", "host_api", "input", "output"}]` | PortAudio 设备表，只含默认 host API（Windows 上是 MME）的设备，所以同一个设备不会以 WASAPI / WDM-KS 等身份重复出现；C# 用 `index` 回传设备。MME 的设备名最长 31 个字符 |
 | `connect` | `host`, `port`, `cid`, `password`, `input`, `output`（设备 index 或 null），可选 `ip_family`（`auto` / `ipv4` / `ipv6`，缺省 `auto`） | `true` / `false` | 阻塞到连上或失败；失败原因走 `state` 事件。`ip_family` 指定优先用的地址族，连不上或没有该族的解析记录时自动改用另一个，见下 |
-| `audio` | `mic`, `speaker`（0–200 %），`denoise`（bool），`input`, `output`，可选 `baseline`（校准基准 dB，-12 ~ +20） | `null` | 未连接时报错 |
+| `audio` | `mic`, `speaker`（0–200 %），`denoise`（bool），`input`, `output`，可选 `baseline`（校准基准 dB，-12 ~ +20），可选 `line`（内话音量 0–100） | `null` | 未连接时报错 |
 | `calibrate` | `input`（设备 index 或 null），`denoise`（bool） | `null` | 立即返回，开始一次麦克风校准，不需要连着；再发一次会取消上一次。进度和结果走 `calibration` 事件 |
 | `calibrate_cancel` | 无 | `null` | 取消正在进行的校准 |
 | `sync` | 见下 | `null` | 立即返回，频道同步在后台线程做 |
 | `range_audio` | `{ "CID": true/false }` | `{"entries": n}` | 替换范围通话策略；未出现的 CID 默认允许 |
-| `ptt` | `active`（bool） | `null` | 开始 / 停止发话；未连接时忽略。C# 已经过滤掉"未上席位"和"设置窗口打开"的情况 |
+| `ptt` | `active`（bool），可选 `target`（`radio` / `line`，缺省 `radio`） | `null` | 开始 / 停止发话；未连接时忽略。`radio` 发到电台栈里开了 TX 的频率，`line` 发到所有接通的内话线路。C# 已经过滤掉"未上席位"和"设置窗口打开"的情况 |
+| `line` | `op`（`call` / `answer` / `hangup`），`id`（线路编号），`call` 时还有 `cid`（对方 CAN ID）和 `kind`（`hot` / `cold`），可选 `callsign`（本人席位呼号，给对方显示） | `call`：对方不在语音服务器上为 `false`；`answer`：线路不在响铃为 `false`；其余 `true` | 内话，见下。未连接时报错 |
 | `disconnect` | 无 | `null` | |
 | `quit` | 无 | `null` | 收尾后退出进程；stdin 关闭也会退出 |
 
@@ -70,6 +74,7 @@ Mumble 用户名（当前即 CID）查询该快照，明确为 `false` 的来源
 | `tx` | `active` | 真正开始 / 停止发话 |
 | `fatal` | `message` | 引擎崩溃 |
 | `calibration` | `stage` 及其字段，见下 | 麦克风校准进度和结果 |
+| `line` | `op`, `id`, `cid`, `kind`, `callsign`, `reason` | 对方的内话信令或线路断开：`call`（来电）、`answer`（对方接了）、`hangup`（`reason`：`remote` 对方挂断、`offline` 对方下线、`reconnect` 本端重连） |
 
 `ip_fallback` 是 `{"reason", "wanted", "used"}`：`reason` 为 `missing`（服务器没有 `wanted` 那个族的解析记录）
 或 `unreachable`（`wanted` 那个族连不上），`wanted` / `used` 为 `IPv4` / `IPv6`。`auto` 时 `wanted` 是系统排在前面的那个族。
@@ -85,7 +90,21 @@ Mumble 用户名（当前即 CID）查询该快照，明确为 `false` 的来源
 C# 把 `gain_db` 按设备名和降噪状态存下来，之后在 `audio` 命令里作为 `baseline` 发送；发送链路为
 降噪 → × 10^(baseline/20) × mic% → 限幅。
 
-改协议时要同时改 can-audio-client 里的 `Services/VoiceBridge.cs` 与 `ViewModels/MainWindowViewModel.Backend.cs`。
+### 内话
+
+管制员之间的点对点电话，走已经登录的同一条 Mumble 连接，不需要额外的服务器或频道：
+
+- **信令**是发给对方会话的 Mumble 私聊文字（发到频道的一律忽略），一行 `CANLINE/1 {"op": …, "id": …, "kind": …, "callsign": …}`（`landline.py`）。
+  对方是谁以 Mumble 用户名（CID）为准，`callsign` 只用于显示；接听、挂断必须来自线路对端的会话，别人伪造的忽略。
+  需要账号有 TextMessage 权限（Murmur 默认就有）。
+- **话音**是 VoiceTarget（编号 2）的会话目标，只发给接通线路的对方本人；收到时按送达方式
+  （`Audio.context` 为 WHISPER）和电台话音区分，对方按电台 PTT 仍按频率处理。内话话音单独混音播放，
+  不点亮任何频率、不进交叉耦合、不受距离静音影响。
+- 规则都在 C#：热线是否自动接听、来电响铃、按哪个 PTT 发到内话。引擎只照做。
+- 对方下线、本端重连时，线路自动断开并发 `hangup` 事件；`disconnect` 时静默清空。
+
+改协议时要同时改两个 C# 客户端：can-audio-client 的 `Services/VoiceBridge.cs` 与 `ViewModels/MainWindowViewModel.Backend.cs`，
+can-controller-client 的 `src/RadarClient/Voice/`。
 
 ## 开发与测试
 

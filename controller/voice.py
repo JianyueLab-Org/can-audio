@@ -30,15 +30,18 @@ from pymumble_py3.constants import (
     PYMUMBLE_CLBK_DISCONNECTED,
     PYMUMBLE_CLBK_PERMISSIONDENIED,
     PYMUMBLE_CLBK_SOUNDRECEIVED,
+    PYMUMBLE_CLBK_TEXTMESSAGERECEIVED,
     PYMUMBLE_CLBK_USERREMOVED,
     PYMUMBLE_CONN_STATE_CONNECTED,
     PYMUMBLE_CONN_STATE_FAILED,
     PYMUMBLE_MSG_TYPES_REJECT,
+    PYMUMBLE_MSG_TYPES_TEXTMESSAGE,
     PYMUMBLE_MSG_TYPES_USERSTATE,
     PYMUMBLE_MSG_TYPES_VOICETARGET,
 )
 
 import denoise
+import landline
 import micgain
 import mumblecompat
 import syncplan
@@ -155,6 +158,7 @@ MUMBLE_RATE = 48000            # pymumble 收发的 PCM 一律是 48 kHz
 # 共用一个编号的话，转发时重编目标会把 PTT 的目标一起改掉，管制员的话音就
 # 发到错误的频率上去了。
 PTT_TARGET_ID = 1
+LINE_TARGET_ID = 2             # 内话：接通的线路的对方会话（见 landline.py）
 XC_TARGET_BASE = 10            # 每个 XC 频率一个编号，从这里往后排
 RX_TIMEOUT = 0.5               # 多久没收到话音就认为对方松开了
 # 服务器写在音频包里的送达方式（Mumble 1.5 Audio.context，pymumble 放在
@@ -286,11 +290,12 @@ class VoiceClient:
         on_state(state, message)          connecting / online / error / stopped
         on_rx(frequency_khz, active, callsign)
         on_tx(active)
+        on_line(op=, id=, cid=, kind=, callsign=, reason=)   对方的内话信令 / 线路断开
     """
 
     def __init__(self, server, cid, password, on_state=None, on_rx=None, on_tx=None,
                  on_connection_change=None, reconnect_limit=RECONNECT_LIMIT, port=64738,
-                 ip_family=mumblecompat.IP_FAMILY_AUTO):
+                 ip_family=mumblecompat.IP_FAMILY_AUTO, on_line=None):
         self.server = server
         self.port = port
         # "auto" / "ipv4" / "ipv6"：优先用哪个地址族，另一个作回退（can-issues#26）
@@ -300,6 +305,7 @@ class VoiceClient:
         self.on_state = on_state
         self.on_rx = on_rx
         self.on_tx = on_tx
+        self.on_line = on_line
         self.on_connection_change = on_connection_change
         # 掉线后最多重连几次，用尽就整个下线，见 BoundedReconnect
         self.reconnect_limit = reconnect_limit
@@ -344,7 +350,11 @@ class VoiceClient:
         self._denoiser = None
         self._mic_limiter = None
         self.speaker_volume = 100
+        self.line_volume = 100           # 内话的音量，0-100，和主音量相乘
         self.transmitting = False
+        # 这一次 PTT 发到哪个 VoiceTarget：电台（PTT_TARGET_ID）或内话（LINE_TARGET_ID）
+        self._tx_target_id = PTT_TARGET_ID
+        self._lines = landline.LineTable()
 
         # 频率 ↔ 频道
         self._channel_ids = {}           # frequency_khz -> channel_id
@@ -474,6 +484,14 @@ class VoiceClient:
             session = user["session"]
         except Exception:
             session = getattr(user, "session", None)
+        if session is not None and session != myself:
+            # 对方下线：和他之间的线路全部断开
+            lines = getattr(self, "_lines", None)
+            gone = lines.remove_session(session) if lines is not None else []
+            if gone:
+                self._program_line_target()
+                for line in gone:
+                    self._emit_line("hangup", line, reason="offline")
         if myself is None or session is None or session != myself:
             return
 
@@ -524,6 +542,8 @@ class VoiceClient:
                                                self._on_user_removed)
             self.mumble.callbacks.set_callback(PYMUMBLE_CLBK_DISCONNECTED, self._on_disconnected)
             self.mumble.callbacks.set_callback(PYMUMBLE_CLBK_SOUNDRECEIVED, self._on_sound)
+            self.mumble.callbacks.set_callback(PYMUMBLE_CLBK_TEXTMESSAGERECEIVED,
+                                               self._on_text_message)
             self.mumble.callbacks.set_callback(PYMUMBLE_CLBK_PERMISSIONDENIED,
                                                self._on_permission_denied)
             self.mumble.callbacks.set_callback(PYMUMBLE_CLBK_CHANNELCREATED,
@@ -710,6 +730,9 @@ class VoiceClient:
         # _sync_lock 里，等它跑完会把 _sent_target 写回旧值，随后重连的这一轮
         # 算出同一组频道就被去重吞掉。挂一个"下一轮必须强制重发"的标记。
         self._force_target = True
+        # 会话号重连后就变了，对方那边已经因为我们下线把线路断掉了
+        for line in self._lines.clear():
+            self._emit_line("hangup", line, reason="reconnect")
         stack = self._stack
         if stack is None:
             return
@@ -771,6 +794,7 @@ class VoiceClient:
             self._rx_mix_wakeup.notify_all()
         with self._range_audio_lock:
             self._range_audio_policy = {}
+        self._lines.clear()
 
         for thread in (self._tx_thread, self._rx_monitor, self._rx_mix_thread,
                        self._connection_thread):
@@ -1445,6 +1469,16 @@ class VoiceClient:
         if not soundchunk or getattr(soundchunk, "pcm", None) is None:
             return
 
+        # 接通的内话线路上对方说的话：只播放，不点亮频率、不转发到交叉耦合、
+        # 不受距离静音影响（管制员之间不设限）。
+        # 只看会话不够：对方接着线路照样会按电台 PTT。内话是发给会话的，送达方式
+        # 一定是 WHISPER；电台的目标是频道，到我们这儿只会是 SHOUT / LISTEN
+        # （Murmur 的 createWhisperTargetCacheFor），所以两者分得开。
+        if (getattr(soundchunk, "target", None) == AUDIO_CONTEXT_WHISPER
+                and self._lines.is_open_session(user.get("session"))):
+            self._play_line_audio(user, soundchunk)
+            return
+
         channel_id = self._rx_channel(user, soundchunk)
         khz = self._channel_to_khz.get(channel_id)
         if khz is None:
@@ -1597,12 +1631,179 @@ class VoiceClient:
                             log.warning(f"the RX callback raised: {e}")
             time.sleep(0.1)
 
+    # ---------- 内话 ----------
+    def line(self, op, line_id, cid=None, kind="cold", callsign=""):
+        """执行 C# 的内话命令。
+
+        - call：给 CID 为 `cid` 的管制员打电话。对方不在语音服务器上时返回 False。
+        - answer：接听对方打进来的线路（ringing），接通后返回 True。
+        - hangup：挂断 / 拒接 / 取消，线路不存在也返回 True（两边可能同时挂）。
+
+        参数不合法抛 ValueError，由 bridge 回成命令错误。
+        """
+        if not self.connected or not self.mumble:
+            raise ValueError(t("line.not_connected"))
+        if op == "call":
+            text = landline.encode("call", line_id, kind, callsign)
+            session = self._session_of(cid)
+            if session is None:
+                return False
+            if not self._lines.add(landline.Line(line_id, str(cid).strip(), session, kind,
+                                                 "", "calling")):
+                raise ValueError(t("line.duplicate_id"))
+            self._send_text(session, text)
+            log.info("intercom call %s to %s (%s line)", line_id, cid, kind)
+            return True
+        if op == "answer":
+            text = landline.encode("answer", line_id, callsign=callsign)
+            line = self._lines.get(line_id)
+            if line is None or line.state != "ringing":
+                return False
+            self._lines.open(line_id)
+            self._program_line_target()
+            self._send_text(line.session, text)
+            log.info("intercom %s answered (%s)", line_id, line.cid)
+            return True
+        if op == "hangup":
+            text = landline.encode("hangup", line_id, callsign=callsign)
+            line = self._lines.remove(line_id)
+            if line is None:
+                return True
+            self._program_line_target()
+            if self.transmitting and self._tx_target_id == LINE_TARGET_ID and not self._lines.open_sessions():
+                self.stop_transmit()
+            self._send_text(line.session, text)
+            log.info("intercom %s hung up (%s)", line_id, line.cid)
+            return True
+        raise ValueError(t("line.unknown_op", op=op))
+
+    def _session_of(self, cid):
+        """语音服务器上用户名（CID）为 cid 的那个会话，不在线返回 None。"""
+        cid = str(cid or "").strip()
+        if not cid or not self.mumble:
+            return None
+        try:
+            mine = self.mumble.users.myself_session
+            users = list(self.mumble.users.values())
+        except Exception:
+            return None
+        for user in users:
+            try:
+                if str(user["name"]).strip() == cid and user["session"] != mine:
+                    return user["session"]
+            except (KeyError, TypeError):
+                continue
+        return None
+
+    def _send_text(self, session, text):
+        message = mumble_pb2.TextMessage()
+        message.session.append(session)
+        message.message = text
+        self.mumble.send_message(PYMUMBLE_MSG_TYPES_TEXTMESSAGE, message)
+
+    def _is_private_message(self, message):
+        """这条文字是不是只发给会话（含我们自己）的私聊。
+
+        频道 / 频道树消息走同一个回调，Murmur 转发时保留原来的收件人字段。
+        不查的话，往频道里发一条 call 就能让频道里所有人一起响铃。
+        """
+        if getattr(message, "channel_id", None) or getattr(message, "tree_id", None):
+            return False
+        mine = getattr(self.mumble.users, "myself_session", None)
+        return mine is not None and mine in (getattr(message, "session", None) or ())
+
+    def _on_text_message(self, message):
+        """对方发来的私聊：是内话信令就照做并报给 C#，别的文字不管。"""
+        body = landline.decode(getattr(message, "message", None))
+        if body is None or not self.mumble or not self._is_private_message(message):
+            return
+        session = getattr(message, "actor", None)
+        try:
+            cid = str(self.mumble.users[session]["name"]).strip()
+        except Exception:
+            return                      # 认不出是谁发的，不理
+        op, line_id = body["op"], body["id"]
+        if op == "call":
+            line = landline.Line(line_id, cid, session, body["kind"], body["callsign"], "ringing")
+            if not self._lines.add(line):
+                return
+            log.info("intercom call %s from %s (%s line)", line_id, cid, body["kind"])
+            self._emit_line("call", line)
+        elif op == "answer":
+            line = self._lines.get(line_id)
+            if line is None or line.state != "calling" or line.session != session:
+                return
+            self._lines.open(line_id, session)
+            self._program_line_target()
+            line.callsign = body["callsign"] or line.callsign
+            log.info("intercom %s answered by %s", line_id, cid)
+            self._emit_line("answer", line)
+        elif op == "hangup":
+            line = self._lines.remove(line_id, session)
+            if line is None:
+                return
+            self._program_line_target()
+            if self.transmitting and self._tx_target_id == LINE_TARGET_ID and not self._lines.open_sessions():
+                self.stop_transmit()
+            log.info("intercom %s hung up by %s", line_id, cid)
+            self._emit_line("hangup", line, reason="remote")
+
+    def _program_line_target(self):
+        """内话的 VoiceTarget：所有接通线路的对方会话。没有接通的线路时编一个空目标。"""
+        if not self.mumble:
+            return
+        try:
+            target = mumble_pb2.VoiceTarget()
+            target.id = LINE_TARGET_ID
+            sessions = self._lines.open_sessions()
+            if sessions:
+                entry = target.targets.add()
+                entry.session.extend(sessions)
+            self.mumble.send_message(PYMUMBLE_MSG_TYPES_VOICETARGET, target)
+            log.debug("intercom VoiceTarget set to sessions %s", sessions)
+        except Exception as e:
+            log.warning(f"setting the intercom voice target failed: {e}")
+
+    def _play_line_audio(self, user, soundchunk):
+        try:
+            audio = np.frombuffer(soundchunk.pcm, dtype=np.int16)
+            if not len(audio):
+                return
+            scale = (self.speaker_volume / 100.0) * (self.line_volume / 100.0)
+            audio = np.clip(audio.astype(np.float32) * scale,
+                            np.iinfo(np.int16).min,
+                            np.iinfo(np.int16).max).astype(np.int16)
+            with self._rx_mix_wakeup:
+                rxmix.enqueue(self._rx_mix_frames, ("line", user.get("session")), audio)
+                self._rx_mix_wakeup.notify()
+        except Exception as e:
+            log.warning(f"queuing the intercom audio raised: {e}")
+
+    def set_line_volume(self, percent):
+        self.line_volume = max(0, min(100, int(percent)))
+
+    def _emit_line(self, op, line, reason=None):
+        if not self.on_line:
+            return
+        try:
+            self.on_line(op=op, id=line.id, cid=line.cid, kind=line.kind,
+                         callsign=line.callsign, reason=reason)
+        except Exception as e:
+            log.warning(f"the intercom callback raised: {e}")
+
     # ---------- 发 ----------
-    def start_transmit(self):
+    def start_transmit(self, target="radio"):
+        """开始发话。target 为 radio（电台栈里开了 TX 的频率）或 line（接通的内话线路）。"""
         if self.transmitting or not self.connected:
             return
-        if not self._tx_channels:
-            return                       # 没有任何频率开了 TX
+        if target == "line":
+            if not self._lines.open_sessions():
+                return                   # 没有接通的线路
+            target_id = LINE_TARGET_ID
+        else:
+            if not self._tx_channels:
+                return                   # 没有任何频率开了 TX
+            target_id = PTT_TARGET_ID
 
         # 等上一条发话线程收完尾再起新的。连按 PTT 时旧线程可能还在退出途中，
         # 它退出时会把 target 清零——那会正好落在新线程开讲之后，话音就发到
@@ -1613,9 +1814,10 @@ class VoiceClient:
 
         myself = getattr(self.mumble.users, "myself", None)
         log.info("PTT started: target %s, channels %s, joined channel %s, input device %s, rate %s Hz",
-             PTT_TARGET_ID, self._tx_channels,
+             target_id, self._tx_channels if target_id == PTT_TARGET_ID else self._lines.open_sessions(),
              myself.get("channel_id") if myself else None,
              self._input_device, self.RATE)
+        self._tx_target_id = target_id
         self.transmitting = True
         if self.on_tx:
             self.on_tx(True)
@@ -1628,6 +1830,11 @@ class VoiceClient:
         self.transmitting = False
         if self.on_tx:
             self.on_tx(False)
+
+    def stop_radio_transmit(self):
+        """电台栈里没有 TX 了：只停电台发话，正在按着的内话 PTT 不受影响。"""
+        if self._tx_target_id == PTT_TARGET_ID:
+            self.stop_transmit()
 
     def _process_mic(self, data):
         """一帧麦克风 PCM → 要发出去的 int16。"""
@@ -1655,7 +1862,7 @@ class VoiceClient:
         exit_reason = "PTT released"
         try:
             with self._audio_lock:
-                self.mumble.sound_output.target = PTT_TARGET_ID
+                self.mumble.sound_output.target = self._tx_target_id
         except Exception as e:
             log.warning(f"switching the voice target failed: {e}")
 
@@ -1679,7 +1886,7 @@ class VoiceClient:
                         continue
                     with self._audio_lock:
                         # 交叉耦合可能刚把 target 切走，每次都重新确认
-                        self.mumble.sound_output.target = PTT_TARGET_ID
+                        self.mumble.sound_output.target = self._tx_target_id
                         self.mumble.sound_output.add_sound(audio.tobytes())
                         queued += 1
             except Exception as e:

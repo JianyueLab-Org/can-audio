@@ -69,16 +69,20 @@ def main():
                         ip_family=data.get('ip_family', 'auto'),
                         on_state=lambda state, message: emit(event='state', state=state, message=message),
                         on_rx=lambda khz, active, callsign: emit(event='rx', khz=khz, active=active, callsign=callsign),
-                        on_tx=lambda active: emit(event='tx', active=active))
+                        on_tx=lambda active: emit(event='tx', active=active),
+                        on_line=lambda **line: emit(event='line', **line))
                     client._input_device = data.get('input')
                     client._output_device = data.get('output')
                     result = client.connect()
                 elif command == 'sync' and client:
                     plan = SyncPlan.from_dict(data)
                     if not plan.tx_frequencies():
-                        client.stop_transmit()
+                        client.stop_radio_transmit()
                     # 频道同步会等待网络往返，不能挡住 PTT 松开指令。
                     threading.Thread(target=client.sync, args=(plan,), daemon=True).start()
+                elif command == 'line' and client:
+                    result = client.line(data['op'], data['id'], cid=data.get('cid'),
+                                         kind=data.get('kind', 'cold'), callsign=data.get('callsign', ''))
                 elif command == 'range_audio' and client:
                     result = {'entries': client.set_range_audio_policy(request.get('data'))}
                 elif command == 'calibrate':
@@ -98,10 +102,15 @@ def main():
                         client.set_mic_baseline(data['baseline'])
                     client.set_speaker_volume(data['speaker'])
                     client.set_mic_denoise(data['denoise'])
+                    if data.get('line') is not None:
+                        client.set_line_volume(data['line'])
                     client.setup_audio(data.get('input'), data.get('output'))
                 elif command == 'ptt':
                     if client:
-                        (client.start_transmit if data['active'] else client.stop_transmit)()
+                        if data['active']:
+                            client.start_transmit(data.get('target', 'radio'))
+                        else:
+                            client.stop_transmit()
                 elif command == 'disconnect':
                     if client:
                         client.disconnect()
