@@ -21,6 +21,7 @@ for _name in ("opuslib", "opuslib.api", "opuslib.api.decoder",
 import landline
 import voice
 from pymumble_py3.constants import PYMUMBLE_MSG_TYPES_TEXTMESSAGE, PYMUMBLE_MSG_TYPES_VOICETARGET
+from pymumble_py3 import mumble_pb2
 from voice import VoiceClient
 
 
@@ -128,7 +129,9 @@ class FakeServer:
         for session in message.session:
             client = self.clients.get(session)
             if client:
-                client._on_text_message(types.SimpleNamespace(actor=actor, message=message.message))
+                client._on_text_message(types.SimpleNamespace(
+                    actor=actor, message=message.message, session=list(message.session),
+                    channel_id=[], tree_id=[]))
 
 
 class FakeMumble:
@@ -200,9 +203,24 @@ class IntercomFlowTest(unittest.TestCase):
         c = VoiceClient("host", "1003", "pw")
         server.join(33, "1003", c)
         a.line("call", "L1", cid="1002")
-        a._on_text_message(types.SimpleNamespace(actor=33, message=landline.encode("answer", "L1")))
+        a._on_text_message(types.SimpleNamespace(
+            actor=33, message=landline.encode("answer", "L1"), session=[11], channel_id=[], tree_id=[]))
         self.assertEqual(a._lines.get("L1").state, "calling")
         self.assertEqual(events["1001"], [])
+
+    def test_only_private_messages_are_signals(self):
+        """发到频道 / 频道树的信令不能让人响铃，收件人里没有自己的也不算。"""
+        server, a, b, events = make_pair()
+        for recipients in ({"channel_id": [0]}, {"tree_id": [0]}, {"session": [11]}, {},
+                           {"session": [22], "channel_id": [0]}):
+            message = mumble_pb2.TextMessage(actor=11, message=landline.encode("call", "L1"),
+                                             **recipients)
+            b._on_text_message(message)
+            self.assertIsNone(b._lines.get("L1"), recipients)
+        self.assertEqual(events["1002"], [])
+        b._on_text_message(mumble_pb2.TextMessage(
+            actor=11, session=[22], message=landline.encode("call", "L1")))
+        self.assertEqual(events["1002"][-1]["op"], "call")
 
     def test_peer_leaving_hangs_up(self):
         server, a, b, events = make_pair()
@@ -275,6 +293,28 @@ class IntercomAudioTest(unittest.TestCase):
         self.assertEqual(rx, [], "内话不能点亮任何频率")
         forward.assert_not_called()
         self.assertIn(("line", 22), a._rx_mix_frames)
+
+    def test_radio_from_an_open_line_peer_still_goes_to_the_frequency(self):
+        """接着线路的对方按电台 PTT：照常点亮频率、转发交叉耦合，不当内话播。"""
+        pcm = (np.ones(960, dtype=np.int16) * 1000).tobytes()
+        for context, mine in ((voice.AUDIO_CONTEXT_SHOUT, 5), (voice.AUDIO_CONTEXT_LISTEN, 0)):
+            with self.subTest(context=context):
+                server, a, b, events = make_pair()
+                a.line("call", "L1", cid="1002")
+                b.line("answer", "L1")
+                a.mumble.users[11]["channel_id"] = mine
+                a.mumble.channels = {5: {"name": voice.syncplan.channel_name(118500)}}
+                a._channel_to_khz = {5: 118500}
+                a._listening = {5} if context == voice.AUDIO_CONTEXT_LISTEN else set()
+                rx = []
+                a.on_rx = lambda *args: rx.append(args)
+                with mock.patch.object(a, "_forward_cross_couple") as forward:
+                    a._on_sound({"session": 22, "name": "1002", "channel_id": 0},
+                                types.SimpleNamespace(pcm=pcm, target=context))
+                self.assertEqual(rx, [(118500, True, "1002")])
+                forward.assert_called_once()
+                self.assertIn((118500, 22), a._rx_mix_frames)
+                self.assertNotIn(("line", 22), a._rx_mix_frames)
 
     def test_line_audio_ignores_range_policy(self):
         server, a, b, events = make_pair()

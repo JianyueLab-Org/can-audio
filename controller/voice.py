@@ -1470,8 +1470,12 @@ class VoiceClient:
             return
 
         # 接通的内话线路上对方说的话：只播放，不点亮频率、不转发到交叉耦合、
-        # 不受距离静音影响（管制员之间不设限）
-        if self._lines.is_open_session(user.get("session")):
+        # 不受距离静音影响（管制员之间不设限）。
+        # 只看会话不够：对方接着线路照样会按电台 PTT。内话是发给会话的，送达方式
+        # 一定是 WHISPER；电台的目标是频道，到我们这儿只会是 SHOUT / LISTEN
+        # （Murmur 的 createWhisperTargetCacheFor），所以两者分得开。
+        if (getattr(soundchunk, "target", None) == AUDIO_CONTEXT_WHISPER
+                and self._lines.is_open_session(user.get("session"))):
             self._play_line_audio(user, soundchunk)
             return
 
@@ -1697,10 +1701,21 @@ class VoiceClient:
         message.message = text
         self.mumble.send_message(PYMUMBLE_MSG_TYPES_TEXTMESSAGE, message)
 
+    def _is_private_message(self, message):
+        """这条文字是不是只发给会话（含我们自己）的私聊。
+
+        频道 / 频道树消息走同一个回调，Murmur 转发时保留原来的收件人字段。
+        不查的话，往频道里发一条 call 就能让频道里所有人一起响铃。
+        """
+        if getattr(message, "channel_id", None) or getattr(message, "tree_id", None):
+            return False
+        mine = getattr(self.mumble.users, "myself_session", None)
+        return mine is not None and mine in (getattr(message, "session", None) or ())
+
     def _on_text_message(self, message):
         """对方发来的私聊：是内话信令就照做并报给 C#，别的文字不管。"""
         body = landline.decode(getattr(message, "message", None))
-        if body is None or not self.mumble:
+        if body is None or not self.mumble or not self._is_private_message(message):
             return
         session = getattr(message, "actor", None)
         try:
@@ -1815,6 +1830,11 @@ class VoiceClient:
         self.transmitting = False
         if self.on_tx:
             self.on_tx(False)
+
+    def stop_radio_transmit(self):
+        """电台栈里没有 TX 了：只停电台发话，正在按着的内话 PTT 不受影响。"""
+        if self._tx_target_id == PTT_TARGET_ID:
+            self.stop_transmit()
 
     def _process_mic(self, data):
         """一帧麦克风 PCM → 要发出去的 int16。"""

@@ -77,7 +77,7 @@ def main():
                 elif command == 'sync' and client:
                     plan = SyncPlan.from_dict(data)
                     if not plan.tx_frequencies():
-                        client.stop_transmit()
+                        client.stop_radio_transmit()
                     # 频道同步会等待网络往返，不能挡住 PTT 松开指令。
                     threading.Thread(target=client.sync, args=(plan,), daemon=True).start()
                 elif command == 'line' and client:

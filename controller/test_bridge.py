@@ -64,6 +64,49 @@ class BridgeTest(unittest.TestCase):
         self.assertIsNone(replies[2]['result'])
         self.assertIsNone(replies[3]['result'])
 
+    def test_sync_without_tx_stops_radio_ptt_but_not_line_ptt(self):
+        """按着内话 PTT 时来一次没有 TX 的 sync，内话不能断；电台 PTT 要停。"""
+        # 真的 bridge.main() 和 VoiceClient，只把连接、频道同步和录音换掉
+        script = '''
+import bridge, landline, voice
+class Client(voice.VoiceClient):
+    def connect(self):
+        self.connected = True
+        self.mumble = type("M", (), {"users": None})()
+        self._lines.add(landline.Line("L1", "1002", 22, "cold", "", "open"))
+        self._tx_channels = [5]
+        return True
+    def sync(self, plan): pass
+    def _transmit_loop(self): pass
+    def disconnect(self, *args, **kwargs): self.connected = False
+voice.VoiceClient = Client
+bridge.main()
+'''
+        empty = {'rx': [118000], 'tx': [], 'xc': [], 'selected': 118000, 'locked': [], 'volumes': {}}
+        for target, expected in (('line', [True, 'synced', False]), ('radio', [True, False, 'synced'])):
+            with self.subTest(target=target):
+                commands = '\n'.join(json.dumps(item) for item in [
+                    {'id': 1, 'command': 'connect',
+                     'data': {'host': 'h', 'port': 1, 'cid': '1001', 'password': 'p'}},
+                    {'id': 2, 'command': 'ptt', 'data': {'active': True, 'target': target}},
+                    {'id': 3, 'command': 'sync', 'data': empty},
+                    {'id': 4, 'command': 'ptt', 'data': {'active': False}},
+                    {'id': 5, 'command': 'quit'},
+                ]) + '\n'
+                process = subprocess.run([sys.executable, '-u', '-c', script], input=commands,
+                                         cwd=Path(__file__).parent, capture_output=True,
+                                         text=True, encoding='utf-8', timeout=20)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                seen = []
+                for line in process.stdout.splitlines():
+                    message = json.loads(line)
+                    self.assertNotIn('error', message)
+                    if message.get('event') == 'tx':
+                        seen.append(message['active'])
+                    elif message.get('id') == 3:
+                        seen.append('synced')
+                self.assertEqual(seen, expected)
+
     def test_sync_plan_is_what_csharp_sends(self):
         from syncplan import SyncPlan
         plan = SyncPlan.from_dict({'rx': [118000, 121700], 'tx': [118000], 'xc': [],
